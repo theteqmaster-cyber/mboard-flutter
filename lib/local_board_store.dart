@@ -31,7 +31,7 @@ class LocalBoardStore {
     final dbPath = p.join(dir.path, 'mboard_local.db');
     _db = await openDatabase(
       dbPath,
-      version: 1,
+      version: 2,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE IF NOT EXISTS boards (
@@ -45,6 +45,8 @@ class LocalBoardStore {
             margin_right REAL NOT NULL DEFAULT 516.0,
             deleted INTEGER NOT NULL DEFAULT 0,
             items_json TEXT NOT NULL DEFAULT '[]',
+            offline_pending_json TEXT NOT NULL DEFAULT '[]',
+            offline_base_version INTEGER NOT NULL DEFAULT 0,
             frame_json TEXT NOT NULL DEFAULT '{}',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
@@ -53,6 +55,21 @@ class LocalBoardStore {
         await db.execute(
           'CREATE INDEX IF NOT EXISTS idx_mboard_local_updated ON boards(deleted, updated_at DESC)',
         );
+        await ensureMBoardReviewSqliteTable(db);
+      },
+      onUpgrade: (db, oldVersion, newVersion) async {
+        if (oldVersion < 2) {
+          try {
+            await db.execute(
+              "ALTER TABLE boards ADD COLUMN offline_pending_json TEXT NOT NULL DEFAULT '[]'",
+            );
+          } catch (_) {}
+          try {
+            await db.execute(
+              'ALTER TABLE boards ADD COLUMN offline_base_version INTEGER NOT NULL DEFAULT 0',
+            );
+          } catch (_) {}
+        }
         await ensureMBoardReviewSqliteTable(db);
       },
     );
@@ -81,6 +98,17 @@ class LocalBoardStore {
       }
     } catch (_) {}
 
+    List<BoardItem> offlinePending = [];
+    try {
+      final rawP = jsonDecode((row['offline_pending_json'] ?? '[]').toString());
+      if (rawP is List) {
+        offlinePending = rawP
+            .whereType<Map>()
+            .map((e) => BoardItem.fromJson(Map<String, dynamic>.from(e)))
+            .toList();
+      }
+    } catch (_) {}
+
     BoardFrame? frame;
     try {
       final rawF = jsonDecode((row['frame_json'] ?? '{}').toString());
@@ -103,6 +131,8 @@ class LocalBoardStore {
           (origin == 'mobile' ? 516.0 : 924.0),
       deleted: ((row['deleted'] as num?)?.toInt() ?? 0) == 1,
       items: items,
+      offlinePendingItems: offlinePending,
+      offlineBaseVersion: (row['offline_base_version'] as num?)?.toInt() ?? 0,
       frame: frame,
       createdAt: (row['created_at'] ?? _nowIso()).toString(),
       updatedAt: (row['updated_at'] ?? _nowIso()).toString(),
@@ -120,6 +150,9 @@ class LocalBoardStore {
         'margin_right': rec.marginRight,
         'deleted': rec.deleted ? 1 : 0,
         'items_json': jsonEncode(rec.items.map((e) => e.toJson()).toList()),
+        'offline_pending_json':
+            jsonEncode(rec.offlinePendingItems.map((e) => e.toJson()).toList()),
+        'offline_base_version': rec.offlineBaseVersion,
         'frame_json': jsonEncode(rec.frame.toJson()),
         'created_at': rec.createdAt,
         'updated_at': rec.updatedAt,
@@ -225,8 +258,11 @@ class LocalBoardStore {
   }
 
   /// Stores a full board snapshot received from Gateway (either Gateway-origin
-  /// mirror OR recovery copy of a Mobile-origin board).
-  Future<void> upsertFromGatewayPayload(Map<String, dynamic> payload) async {
+  /// mirror OR merged recovery copy of a Mobile-origin board).
+  Future<void> upsertFromGatewayPayload(
+    Map<String, dynamic> payload, {
+    bool forceOverwritePending = false,
+  }) async {
     final d = _db;
     if (d == null) return;
     final incoming = LocalBoardRecord.fromSyncPayload(payload);
@@ -235,15 +271,46 @@ class LocalBoardStore {
     final existing = await getBoard(incoming.id, includeDeleted: true);
     if (existing != null &&
         existing.isMobileOrigin &&
-        existing.version > incoming.version) {
+        existing.version > incoming.version &&
+        !forceOverwritePending) {
       // Never overwrite a newer authoritative local mobile board with an older backup!
       return;
+    }
+    if (existing != null &&
+        !existing.isMobileOrigin &&
+        existing.offlinePendingItems.isNotEmpty &&
+        !forceOverwritePending) {
+      // Preserve pending risky offline edits until offline_append_merge completes on Gateway!
+      incoming.offlinePendingItems = existing.offlinePendingItems;
+      incoming.offlineBaseVersion = existing.offlineBaseVersion;
+      final existingIds = incoming.items.map((e) => e.id).toSet();
+      for (final p in existing.offlinePendingItems) {
+        if (!existingIds.contains(p.id)) incoming.items.add(p);
+      }
     }
 
     await d.insert(
       'boards',
       _recordToRow(incoming),
       conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<List<LocalBoardRecord>> listBoardsWithOfflinePending() async {
+    final recs = await listActiveRecords();
+    return recs
+        .where((r) => !r.isMobileOrigin && r.offlinePendingItems.isNotEmpty)
+        .toList();
+  }
+
+  Future<void> clearOfflinePending(String boardId) async {
+    final d = _db;
+    if (d == null || boardId.isEmpty) return;
+    await d.update(
+      'boards',
+      {'offline_pending_json': '[]', 'offline_base_version': 0},
+      where: 'id = ?',
+      whereArgs: [boardId],
     );
   }
 

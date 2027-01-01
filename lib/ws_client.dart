@@ -136,12 +136,58 @@ class MBoardWsClient extends ChangeNotifier {
 
   Future<void> _sendSyncManifest() async {
     if (!connected) return;
+    // 1. Flush any risky offline edits made on Gateway-origin boards (appends below last ink!)
+    final pendingRisky = await localStore.listBoardsWithOfflinePending();
+    for (final rec in pendingRisky) {
+      send({
+        't': 'offline_append_merge',
+        'board_id': rec.id,
+        'base_version': rec.offlineBaseVersion,
+        'items': rec.offlinePendingItems.map((e) => e.toJson()).toList(),
+      });
+    }
+    // 2. Send manifest for mobile-origin backups & gateway-origin refreshes
     final manifest = await localStore.listSyncManifest();
     send({
       't': 'sync_manifest',
       'device_id': _deviceId,
       'boards': manifest,
     });
+  }
+
+  /// Fetches live assWrite config from Gateway -> MCR Core (falls back cleanly offline).
+  Future<Map<String, dynamic>?> fetchAssWriteConfig() async {
+    if (_host.isEmpty) return null;
+    try {
+      final uri = Uri.parse(
+        'http://$_host:$_httpPort/mboard/read_api.php?action=agent_config',
+      );
+      final res = await _http.get(uri).timeout(const Duration(seconds: 3));
+      if (res.statusCode == 200) {
+        final dec = jsonDecode(res.body);
+        if (dec is Map && dec['ok'] == true && dec['asswrite'] is Map) {
+          return Map<String, dynamic>.from(dec['asswrite'] as Map);
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// Relays lightweight batched assWrite telemetry to Gateway -> MCR Core Operations.
+  Future<void> sendAssWriteTelemetry(Map<String, dynamic> payload) async {
+    if (_host.isEmpty) return;
+    try {
+      final uri = Uri.parse(
+        'http://$_host:$_httpPort/mboard/read_api.php?action=telemetry',
+      );
+      await _http
+          .post(
+            uri,
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode(payload),
+          )
+          .timeout(const Duration(seconds: 3));
+    } catch (_) {}
   }
 
   /// Syncs any offline-saved mBoard app reviews cleanly to `/mboard/mobile_api.php?action=review_sync`.
@@ -595,7 +641,16 @@ class MBoardWsClient extends ChangeNotifier {
         unawaited(_applySyncPlan(parsed));
       } else if (t == 'board_synced' && parsed['board'] is Map) {
         final bMap = Map<String, dynamic>.from(parsed['board'] as Map);
-        unawaited(localStore.upsertFromGatewayPayload(bMap).then((_) => reloadBoardsFromLocalStore()));
+        final bid = (bMap['id'] ?? '').toString();
+        unawaited(
+          localStore
+              .clearOfflinePending(bid)
+              .then((_) => localStore.upsertFromGatewayPayload(
+                    bMap,
+                    forceOverwritePending: true,
+                  ))
+              .then((_) => reloadBoardsFromLocalStore()),
+        );
       } else if (t == 'board_deleted' && parsed['board_id'] != null) {
         final rmId = parsed['board_id'].toString();
         unawaited(localStore.applyGatewayTombstone(rmId).then((_) => reloadBoardsFromLocalStore()));
@@ -794,11 +849,17 @@ class MBoardWsClient extends ChangeNotifier {
     unawaited(createMobileBoard(title, paperStyle: paperStyle));
   }
 
-  Future<void> persistLocalBoardAndBackup(LocalBoardRecord rec) async {
-    await localStore.saveRecord(rec, bumpVersion: true);
+  /// Persists board locally in SQLite WITHOUT blasting full `board_push` on every stroke.
+  /// Set `pushFullBoard: true` only for explicit syncs, reconnects, or board-level mutations.
+  Future<void> persistLocalBoardAndBackup(
+    LocalBoardRecord rec, {
+    bool bumpVersion = true,
+    bool pushFullBoard = false,
+  }) async {
+    await localStore.saveRecord(rec, bumpVersion: bumpVersion);
     _activeBoardPayload = rec.toSyncPayload();
     await reloadBoardsFromLocalStore();
-    if (connected && rec.isMobileOrigin) {
+    if (pushFullBoard && connected && rec.isMobileOrigin) {
       send({
         't': 'board_push',
         'device_id': _deviceId,

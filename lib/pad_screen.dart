@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'diary_painter.dart';
 import 'mboard_pdf_generator.dart';
@@ -30,7 +32,10 @@ class PadScreen extends StatefulWidget {
   State<PadScreen> createState() => _PadScreenState();
 }
 
-class _PadScreenState extends State<PadScreen> {
+class _PadScreenState extends State<PadScreen>
+    with SingleTickerProviderStateMixin {
+  static const String _kAssWriteCfgKey = 'mboard_asswrite_cfg_v1';
+
   String? _boardId;
   String _boardTitle = 'Diary Page 1';
   String _paperStyle = 'diary';
@@ -42,10 +47,41 @@ class _PadScreenState extends State<PadScreen> {
   String _updatedAt = '';
   BoardFrame _frame = BoardFrame();
   List<BoardItem> _items = [];
+  List<BoardItem> _offlinePendingItems = [];
+  int _offlineBaseVersion = 0;
   final Map<String, BoardItem> _remoteLiveStrokes = {};
   final List<BoardItem> _offlineQueue = [];
   final List<List<BoardItem>> _localUndoStack = [];
   final List<List<BoardItem>> _localRedoStack = [];
+
+  // Performance-First Deferred Sync (default OFF -> fast local writing + calm batches)
+  bool _liveSync = false;
+  final Map<String, BoardItem> _deferredAdded = {};
+  final Set<String> _deferredDeleted = {};
+  bool _deferredFrameDirty = false;
+  Timer? _deferredTimer;
+  Timer? _localSaveTimer;
+
+  // Agent #1 assWrite (100% Offline Smooth Auto-Scroll Companion)
+  bool _assWriteEnabled = true;
+  int _assWriteTriggerPct = 76;
+  int _assWriteDwellMs = 750;
+  int _assWriteScrollLines = 4;
+  int _assWriteCooldownMs = 1800;
+  Timer? _assWriteDwellTimer;
+  Timer? _assWriteChipTimer;
+  Timer? _assWriteTelTimer;
+  late final AnimationController _assWriteAnimCtrl;
+  double _assWriteAnimStartY = 0.0;
+  double _assWriteAnimTargetY = 0.0;
+  int _assWriteLastScrollMs = 0;
+  double _assWriteLastDeltaY = 0.0;
+  bool _showAssWriteChip = false;
+  int _assWriteChipLines = 4;
+  int _telScrolls = 0;
+  int _telLines = 0;
+  int _telUndos = 0;
+  int _telOverrides = 0;
 
   // Active drawing state
   PadTool _tool = PadTool.fineNib;
@@ -57,7 +93,6 @@ class _PadScreenState extends State<PadScreen> {
   // Pointer tracking (raw Listener for zero GestureArena latency!)
   final Map<int, Offset> _activePointers = {};
   int? _drawingPointerId;
-  Offset? _readOnlyPanLast;
   BoardItem? _activeLocalStroke;
   final List<List<double>> _pendingDeltaPts = [];
   int _lastFlushMs = 0;
@@ -70,15 +105,33 @@ class _PadScreenState extends State<PadScreen> {
   final math.Random _rng = math.Random();
   Size _canvasSize = Size.zero;
 
-  bool get _isReadOnly => !BoardAccessPolicy.canEditOnMobile(
+  /// Non-blocking visual danger warning: true when editing a Gateway board offline!
+  bool get _isConflictRisk => BoardAccessPolicy.isConflictRiskOnMobile(
         origin: _origin,
         gatewayConnected: widget.ws.connected,
       );
+
+  int get _deferredPendingCount =>
+      _deferredAdded.length +
+      _deferredDeleted.length +
+      (_deferredFrameDirty ? 1 : 0);
 
   @override
   void initState() {
     super.initState();
     _enterLandscapeMode();
+
+    _assWriteAnimCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 260),
+    )..addListener(() {
+        if (!mounted) return;
+        final t = Curves.easeOutCubic.transform(_assWriteAnimCtrl.value);
+        setState(() {
+          _frame.y =
+              _assWriteAnimStartY + (_assWriteAnimTargetY - _assWriteAnimStartY) * t;
+        });
+      });
 
     _boardId = widget.initialBoardId ?? widget.ws.activeBoardId;
     if (widget.initialTitle != null && widget.initialTitle!.isNotEmpty) {
@@ -97,11 +150,17 @@ class _PadScreenState extends State<PadScreen> {
       }
     }
 
-    // Also hydrate full persisted board record from local SQLite (100% offline-capable!)
+    // Hydrate full persisted board record from local SQLite (100% offline-capable!)
     unawaited(_hydrateFromLocalStore());
+    unawaited(_loadAssWriteConfig());
+
+    _assWriteTelTimer = Timer.periodic(
+      const Duration(seconds: 35),
+      (_) => unawaited(_flushAssWriteTelemetry()),
+    );
 
     widget.ws.onMessage = _handleWsMessage;
-    widget.ws.onConnected = _flushOfflineQueueIfAny;
+    widget.ws.onConnected = _onWsReconnected;
     widget.ws.addListener(_onWsStatusChange);
   }
 
@@ -122,6 +181,8 @@ class _PadScreenState extends State<PadScreen> {
       _updatedAt = rec.updatedAt;
       _frame = rec.frame.copy();
       _items = List<BoardItem>.from(rec.items);
+      _offlinePendingItems = List<BoardItem>.from(rec.offlinePendingItems);
+      _offlineBaseVersion = rec.offlineBaseVersion;
     });
   }
 
@@ -137,22 +198,236 @@ class _PadScreenState extends State<PadScreen> {
       marginLeft: _marginLeft,
       marginRight: _marginRight,
       items: List<BoardItem>.from(_items),
+      offlinePendingItems: List<BoardItem>.from(_offlinePendingItems),
+      offlineBaseVersion: _offlineBaseVersion,
       frame: _frame.copy(),
       createdAt: _createdAt.isNotEmpty ? _createdAt : nowIso,
       updatedAt: nowIso,
     );
   }
 
-  Future<void> _persistLocalState({bool backupIfMobile = true}) async {
+  Future<void> _persistLocalState({
+    bool bumpVersion = true,
+    bool pushFullBoard = false,
+  }) async {
     if (_boardId == null || _boardId!.isEmpty) return;
     final rec = _snapshotLocalRecord();
-    if (backupIfMobile) {
-      await widget.ws.persistLocalBoardAndBackup(rec);
-      _version = rec.version;
-      _updatedAt = rec.updatedAt;
-    } else {
-      await widget.ws.localStore.saveRecord(rec, bumpVersion: false);
+    await widget.ws.persistLocalBoardAndBackup(
+      rec,
+      bumpVersion: bumpVersion,
+      pushFullBoard: pushFullBoard,
+    );
+    _version = rec.version;
+    _updatedAt = rec.updatedAt;
+  }
+
+  void _scheduleLocalDbSave({bool bumpVersion = false}) {
+    _localSaveTimer?.cancel();
+    _localSaveTimer = Timer(const Duration(milliseconds: 450), () {
+      unawaited(_persistLocalState(bumpVersion: bumpVersion, pushFullBoard: false));
+    });
+  }
+
+  void _scheduleDeferredSync() {
+    _deferredTimer?.cancel();
+    _deferredTimer = Timer(const Duration(seconds: 5), () {
+      _flushDeferredSync(showToast: false);
+    });
+  }
+
+  void _queueDeferredAdd(BoardItem item) {
+    _deferredDeleted.remove(item.id);
+    _deferredAdded[item.id] = item;
+    if (widget.ws.connected) _scheduleDeferredSync();
+  }
+
+  void _queueDeferredDelete(Iterable<String> ids) {
+    for (final id in ids) {
+      _deferredAdded.remove(id);
+      _deferredDeleted.add(id);
     }
+    if (widget.ws.connected) _scheduleDeferredSync();
+  }
+
+  void _flushDeferredSync({bool showToast = false}) {
+    _deferredTimer?.cancel();
+    _deferredTimer = null;
+    if (!widget.ws.connected || _boardId == null || _boardId!.isEmpty) return;
+    if (_deferredPendingCount == 0) {
+      if (showToast && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            behavior: SnackBarBehavior.floating,
+            duration: Duration(seconds: 1),
+            content: Text('✓ Everything already synced'),
+          ),
+        );
+      }
+      return;
+    }
+    widget.ws.send({
+      't': 'deferred_batch',
+      'board_id': _boardId,
+      'added': _deferredAdded.values.map((e) => e.toJson()).toList(),
+      'deleted': _deferredDeleted.toList(),
+      if (_deferredFrameDirty) 'frame': _frame.toJson(),
+    });
+    _deferredAdded.clear();
+    _deferredDeleted.clear();
+    _deferredFrameDirty = false;
+    if (mounted) setState(() {});
+    if (showToast && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          behavior: SnackBarBehavior.floating,
+          duration: Duration(seconds: 1),
+          content: Text('✓ Synced edits to Gateway PC'),
+        ),
+      );
+    }
+  }
+
+  // ── AGENT #1: assWrite (100% OFFLINE AUTO-SCROLL COMPANION) ──
+  Future<void> _loadAssWriteConfig() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_kAssWriteCfgKey);
+      if (raw != null && raw.isNotEmpty) {
+        final dec = jsonDecode(raw);
+        if (dec is Map) _applyAssWriteCfgMap(dec);
+      }
+    } catch (_) {}
+    final live = await widget.ws.fetchAssWriteConfig();
+    if (live != null) {
+      _applyAssWriteCfgMap(live);
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString(_kAssWriteCfgKey, jsonEncode(live));
+      } catch (_) {}
+    }
+  }
+
+  void _applyAssWriteCfgMap(Map cfg) {
+    if (!mounted) return;
+    setState(() {
+      if (cfg['enabled'] != null) _assWriteEnabled = cfg['enabled'] == true;
+      if (cfg['trigger_zone_pct'] is num) {
+        _assWriteTriggerPct = (cfg['trigger_zone_pct'] as num).toInt().clamp(60, 90);
+      }
+      if (cfg['dwell_ms'] is num) {
+        _assWriteDwellMs = (cfg['dwell_ms'] as num).toInt().clamp(300, 2000);
+      }
+      if (cfg['scroll_lines'] is num) {
+        _assWriteScrollLines = (cfg['scroll_lines'] as num).toInt().clamp(2, 8);
+      }
+      if (cfg['cooldown_ms'] is num) {
+        _assWriteCooldownMs = (cfg['cooldown_ms'] as num).toInt().clamp(600, 5000);
+      }
+    });
+  }
+
+  void _cancelAssWriteMotion() {
+    _assWriteDwellTimer?.cancel();
+    _assWriteDwellTimer = null;
+    if (_assWriteAnimCtrl.isAnimating) {
+      _assWriteAnimCtrl.stop();
+    }
+  }
+
+  void _smoothGlideFrameY(double deltaWorldY) {
+    _cancelAssWriteMotion();
+    _assWriteAnimStartY = _frame.y;
+    _assWriteAnimTargetY = _frame.y + deltaWorldY;
+    _assWriteAnimCtrl.forward(from: 0.0).whenCompleteOrCancel(() {
+      _deferredFrameDirty = true;
+      _scheduleLocalDbSave(bumpVersion: false);
+      if (widget.ws.connected && _liveSync) {
+        widget.ws.send({
+          't': 'frame',
+          if (_boardId != null) 'board_id': _boardId,
+          'frame': _frame.toJson(),
+        });
+        _deferredFrameDirty = false;
+      } else if (widget.ws.connected) {
+        _scheduleDeferredSync();
+      }
+    });
+  }
+
+  void _evaluateAssWriteAfterStroke(BoardItem stroke) {
+    if (!_assWriteEnabled || _canvasSize.height <= 0) return;
+    if (_tool != PadTool.fineNib &&
+        _tool != PadTool.pen &&
+        _tool != PadTool.highlighter) {
+      return;
+    }
+    if (stroke.points.length < 2) return;
+
+    final t = DiaryCanvasPainter.computeTransform(_canvasSize, _frame);
+    double minSx = double.infinity, maxSx = double.negativeInfinity;
+    double minSy = double.infinity, maxSy = double.negativeInfinity;
+    for (final pt in stroke.points) {
+      final sx = (pt.dx - _frame.x) * t.scale + t.ox;
+      final sy = (pt.dy - _frame.y) * t.scale + t.oy;
+      if (sx < minSx) minSx = sx;
+      if (sx > maxSx) maxSx = sx;
+      if (sy < minSy) minSy = sy;
+      if (sy > maxSy) maxSy = sy;
+    }
+    final dx = maxSx - minSx;
+    final dy = maxSy - minSy;
+    final spanPx = math.sqrt(dx * dx + dy * dy);
+    if (spanPx < 8.0) return; // Ignore tiny accidental taps/dots!
+
+    final thresholdY = _canvasSize.height * (_assWriteTriggerPct / 100.0);
+    if (maxSy < thresholdY) return;
+
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (nowMs - _assWriteLastScrollMs < _assWriteCooldownMs) return;
+
+    _cancelAssWriteMotion();
+    _assWriteDwellTimer = Timer(Duration(milliseconds: _assWriteDwellMs), () {
+      if (!mounted || !_assWriteEnabled || _activePointers.isNotEmpty) return;
+      final lines = _assWriteScrollLines.clamp(2, 8);
+      final deltaY = lines * 36.0;
+      _assWriteLastScrollMs = DateTime.now().millisecondsSinceEpoch;
+      _assWriteLastDeltaY = deltaY;
+      _telScrolls += 1;
+      _telLines += lines;
+      _smoothGlideFrameY(deltaY);
+      setState(() {
+        _assWriteChipLines = lines;
+        _showAssWriteChip = true;
+      });
+      _assWriteChipTimer?.cancel();
+      _assWriteChipTimer = Timer(const Duration(milliseconds: 2600), () {
+        if (mounted) setState(() => _showAssWriteChip = false);
+      });
+    });
+  }
+
+  Future<void> _flushAssWriteTelemetry() async {
+    if (_telScrolls == 0 && _telUndos == 0 && _telOverrides == 0) return;
+    final payload = {
+      'agent_id': 'asswrite',
+      'event': 'batch',
+      'board_id': _boardId ?? '',
+      'device': 'mobile_pad',
+      'scrolls': _telScrolls,
+      'lines_advanced': _telLines,
+      'undos': _telUndos,
+      'manual_overrides': _telOverrides,
+    };
+    _telScrolls = 0;
+    _telLines = 0;
+    _telUndos = 0;
+    _telOverrides = 0;
+    await widget.ws.sendAssWriteTelemetry(payload);
+  }
+
+  void _onWsReconnected() {
+    _flushDeferredSync(showToast: false);
+    _flushOfflineQueueIfAny();
   }
 
   void _pushLocalUndo() {
@@ -202,10 +477,18 @@ class _PadScreenState extends State<PadScreen> {
 
   @override
   void dispose() {
+    _flushDeferredSync(showToast: false);
+    unawaited(_flushAssWriteTelemetry());
+    _cancelAssWriteMotion();
+    _deferredTimer?.cancel();
+    _localSaveTimer?.cancel();
+    _assWriteChipTimer?.cancel();
+    _assWriteTelTimer?.cancel();
+    _assWriteAnimCtrl.dispose();
     if (widget.ws.onMessage == _handleWsMessage) {
       widget.ws.onMessage = null;
     }
-    if (widget.ws.onConnected == _flushOfflineQueueIfAny) {
+    if (widget.ws.onConnected == _onWsReconnected) {
       widget.ws.onConnected = null;
     }
     widget.ws.removeListener(_onWsStatusChange);
@@ -277,8 +560,51 @@ class _PadScreenState extends State<PadScreen> {
       if (b['id']?.toString() == _boardId) {
         setState(() {
           _applyBoardPayload(b);
+          _offlinePendingItems.clear();
+          _offlineBaseVersion = 0;
           _remoteLiveStrokes.clear();
         });
+        if (msg['conflict_appended'] == true && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              behavior: SnackBarBehavior.floating,
+              content: Text('⚠ Offline edits merged safely below last ink!'),
+            ),
+          );
+        }
+      }
+      return;
+    }
+
+    if (t == 's_abort' && msg['id'] != null) {
+      setState(() => _remoteLiveStrokes.remove(msg['id'].toString()));
+      return;
+    }
+
+    if (t == 'undo_empty') {
+      if (_localUndoStack.isNotEmpty) {
+        _localRedoStack.add(List<BoardItem>.from(_items));
+        setState(() => _items = _localUndoStack.removeLast());
+        widget.ws.send({
+          't': 'replace_items_local',
+          if (_boardId != null) 'board_id': _boardId,
+          'items': _items.map((e) => e.toJson()).toList(),
+        });
+        _scheduleLocalDbSave(bumpVersion: true);
+      }
+      return;
+    }
+
+    if (t == 'redo_empty') {
+      if (_localRedoStack.isNotEmpty) {
+        _localUndoStack.add(List<BoardItem>.from(_items));
+        setState(() => _items = _localRedoStack.removeLast());
+        widget.ws.send({
+          't': 'replace_items_local',
+          if (_boardId != null) 'board_id': _boardId,
+          'items': _items.map((e) => e.toJson()).toList(),
+        });
+        _scheduleLocalDbSave(bumpVersion: true);
       }
       return;
     }
@@ -333,6 +659,7 @@ class _PadScreenState extends State<PadScreen> {
           _items.add(item);
         }
       });
+      _scheduleLocalDbSave(bumpVersion: false);
       return;
     }
 
@@ -346,6 +673,7 @@ class _PadScreenState extends State<PadScreen> {
           _items.add(item);
         }
       });
+      _scheduleLocalDbSave(bumpVersion: false);
       return;
     }
 
@@ -355,12 +683,14 @@ class _PadScreenState extends State<PadScreen> {
         final idx = _items.indexWhere((x) => x.id == item.id);
         if (idx >= 0) _items[idx] = item;
       });
+      _scheduleLocalDbSave(bumpVersion: false);
       return;
     }
 
     if (t == 'del' && msg['ids'] is List) {
       final rm = (msg['ids'] as List).map((e) => e.toString()).toSet();
       setState(() => _items.removeWhere((x) => rm.contains(x.id)));
+      _scheduleLocalDbSave(bumpVersion: false);
       return;
     }
 
@@ -372,6 +702,7 @@ class _PadScreenState extends State<PadScreen> {
             .toList();
         _remoteLiveStrokes.clear();
       });
+      _scheduleLocalDbSave(bumpVersion: false);
       return;
     }
 
@@ -381,11 +712,13 @@ class _PadScreenState extends State<PadScreen> {
           Map<String, dynamic>.from(msg['frame'] as Map),
         );
       });
+      _scheduleLocalDbSave(bumpVersion: false);
       return;
     }
 
     if (t == 'paper_style' && msg['style'] != null) {
       setState(() => _paperStyle = msg['style'].toString());
+      _scheduleLocalDbSave(bumpVersion: false);
     }
   }
 
@@ -435,13 +768,13 @@ class _PadScreenState extends State<PadScreen> {
     }
   }
 
-  // ── RAW ZERO-LATENCY POINTER HANDLERS ──
+  // ── RAW ZERO-LATENCY POINTER HANDLERS (NON-BLOCKING + DEFERRED SYNC + ASSWRITE) ──
   void _onPointerDown(PointerDownEvent e) {
+    _cancelAssWriteMotion();
     _activePointers[e.pointer] = e.localPosition;
 
-    if (_activePointers.length == 2 && (!_panLocked || _isReadOnly)) {
+    if (_activePointers.length == 2 && !_panLocked) {
       _cancelLocalStrokeIfTiny();
-      _readOnlyPanLast = null;
       final pts = _activePointers.values.toList();
       _lastTwoFingerMid = (pts[0] + pts[1]) * 0.5;
       _lastTwoFingerDist = (pts[0] - pts[1]).distance;
@@ -449,13 +782,6 @@ class _PadScreenState extends State<PadScreen> {
     }
 
     if (_activePointers.length > 1 || _drawingPointerId != null) return;
-
-    // In Read-Only mode (Gateway board while offline), 1-finger drag pans smoothly for reading!
-    if (_isReadOnly) {
-      _drawingPointerId = e.pointer;
-      _readOnlyPanLast = e.localPosition;
-      return;
-    }
 
     _drawingPointerId = e.pointer;
     final wpt = DiaryCanvasPainter.screenToWorld(
@@ -486,7 +812,7 @@ class _PadScreenState extends State<PadScreen> {
     _pendingDeltaPts.clear();
     _lastFlushMs = DateTime.now().millisecondsSinceEpoch;
 
-    if (widget.ws.connected) {
+    if (_liveSync && widget.ws.connected) {
       widget.ws.send({
         't': 's0',
         if (_boardId != null) 'board_id': _boardId,
@@ -504,13 +830,20 @@ class _PadScreenState extends State<PadScreen> {
   void _onPointerMove(PointerMoveEvent e) {
     _activePointers[e.pointer] = e.localPosition;
 
-    if (_activePointers.length == 2 && (!_panLocked || _isReadOnly) && _lastTwoFingerMid != null) {
+    if (_activePointers.length == 2 && !_panLocked && _lastTwoFingerMid != null) {
       final pts = _activePointers.values.toList();
       final mid = (pts[0] + pts[1]) * 0.5;
       final dist = (pts[0] - pts[1]).distance;
       final t = DiaryCanvasPainter.computeTransform(_canvasSize, _frame);
 
       final deltaScreen = mid - _lastTwoFingerMid!;
+      // Detect manual pan-up right after assWrite scrolled down (telemetry override!)
+      if (deltaScreen.dy > 14 &&
+          _assWriteLastScrollMs > 0 &&
+          (DateTime.now().millisecondsSinceEpoch - _assWriteLastScrollMs) < 3000) {
+        _telOverrides += 1;
+        _assWriteLastScrollMs = 0;
+      }
       _frame.x -= deltaScreen.dx / t.scale;
       _frame.y -= deltaScreen.dy / t.scale;
 
@@ -535,15 +868,6 @@ class _PadScreenState extends State<PadScreen> {
 
     if (e.pointer != _drawingPointerId) return;
 
-    if (_isReadOnly && _readOnlyPanLast != null) {
-      final t = DiaryCanvasPainter.computeTransform(_canvasSize, _frame);
-      final delta = e.localPosition - _readOnlyPanLast!;
-      _frame.x -= delta.dx / t.scale;
-      _frame.y -= delta.dy / t.scale;
-      _readOnlyPanLast = e.localPosition;
-      setState(() {});
-      return;
-    }
     final wpt = DiaryCanvasPainter.screenToWorld(
       e.localPosition,
       _canvasSize,
@@ -561,20 +885,22 @@ class _PadScreenState extends State<PadScreen> {
     if ((wpt - prev).distance < 1.1) return;
 
     st.points.add(wpt);
-    _pendingDeltaPts.add([
-      double.parse(wpt.dx.toStringAsFixed(2)),
-      double.parse(wpt.dy.toStringAsFixed(2)),
-    ]);
+    if (_liveSync && widget.ws.connected) {
+      _pendingDeltaPts.add([
+        double.parse(wpt.dx.toStringAsFixed(2)),
+        double.parse(wpt.dy.toStringAsFixed(2)),
+      ]);
 
-    final now = DateTime.now().millisecondsSinceEpoch;
-    if (widget.ws.connected && now - _lastFlushMs >= 10 && _pendingDeltaPts.isNotEmpty) {
-      widget.ws.send({
-        't': 'sp',
-        'id': st.id,
-        'pts': List<List<double>>.from(_pendingDeltaPts),
-      });
-      _pendingDeltaPts.clear();
-      _lastFlushMs = now;
+      final now = DateTime.now().millisecondsSinceEpoch;
+      if (now - _lastFlushMs >= 10 && _pendingDeltaPts.isNotEmpty) {
+        widget.ws.send({
+          't': 'sp',
+          'id': st.id,
+          'pts': List<List<double>>.from(_pendingDeltaPts),
+        });
+        _pendingDeltaPts.clear();
+        _lastFlushMs = now;
+      }
     }
     setState(() {});
   }
@@ -585,35 +911,36 @@ class _PadScreenState extends State<PadScreen> {
     if (_lastTwoFingerMid != null && _activePointers.length < 2) {
       _lastTwoFingerMid = null;
       _lastTwoFingerDist = null;
-      if (!_isReadOnly) {
-        if (widget.ws.connected) {
-          widget.ws.send({
-            't': 'frame',
-            if (_boardId != null) 'board_id': _boardId,
-            'frame': _frame.toJson(),
-          });
-        }
-        unawaited(_persistLocalState(backupIfMobile: _origin == 'mobile'));
+      if (_liveSync && widget.ws.connected) {
+        widget.ws.send({
+          't': 'frame',
+          if (_boardId != null) 'board_id': _boardId,
+          'frame': _frame.toJson(),
+        });
+      } else if (widget.ws.connected) {
+        _deferredFrameDirty = true;
+        _scheduleDeferredSync();
       }
+      _scheduleLocalDbSave(bumpVersion: false);
     }
 
     if (e.pointer != _drawingPointerId) return;
     _drawingPointerId = null;
-    if (_readOnlyPanLast != null) {
-      _readOnlyPanLast = null;
-      return;
-    }
 
     if (_tool == PadTool.eraser) {
       if (_erasedIdsThisSweep.isNotEmpty) {
-        if (widget.ws.connected) {
+        final rmList = _erasedIdsThisSweep.toList();
+        _offlinePendingItems.removeWhere((it) => _erasedIdsThisSweep.contains(it.id));
+        if (_liveSync && widget.ws.connected) {
           widget.ws.send({
             't': 'del',
             if (_boardId != null) 'board_id': _boardId,
-            'ids': _erasedIdsThisSweep.toList(),
+            'ids': rmList,
           });
+        } else if (widget.ws.connected) {
+          _queueDeferredDelete(rmList);
         }
-        unawaited(_persistLocalState(backupIfMobile: _origin == 'mobile'));
+        _scheduleLocalDbSave(bumpVersion: _origin == 'mobile');
       }
       _erasedIdsThisSweep.clear();
       return;
@@ -624,40 +951,68 @@ class _PadScreenState extends State<PadScreen> {
     if (st == null) return;
 
     _pushLocalUndo();
+    setState(() => _items.add(st));
+
     if (widget.ws.connected) {
-      if (_pendingDeltaPts.isNotEmpty) {
-        widget.ws.send({
-          't': 'sp',
-          'id': st.id,
-          'pts': List<List<double>>.from(_pendingDeltaPts),
-        });
+      if (_liveSync) {
+        if (_pendingDeltaPts.isNotEmpty) {
+          widget.ws.send({
+            't': 'sp',
+            'id': st.id,
+            'pts': List<List<double>>.from(_pendingDeltaPts),
+          });
+          _pendingDeltaPts.clear();
+        }
+        widget.ws.send({'t': 's1', 'id': st.id});
+      } else {
         _pendingDeltaPts.clear();
+        _queueDeferredAdd(st);
       }
-      widget.ws.send({'t': 's1', 'id': st.id});
-      setState(() => _items.add(st));
-      unawaited(_persistLocalState(backupIfMobile: _origin == 'mobile'));
+      _scheduleLocalDbSave(bumpVersion: _origin == 'mobile');
     } else {
       _pendingDeltaPts.clear();
-      // Mobile-origin boards save directly into local SQLite cleanly offline!
-      setState(() => _items.add(st));
-      unawaited(_persistLocalState(backupIfMobile: false));
+      if (_origin == 'gateway') {
+        // Non-blocking risky offline edit on a Gateway board: save locally & stage for append-below-last-ink on sync!
+        if (_offlineBaseVersion == 0) _offlineBaseVersion = _version;
+        _offlinePendingItems.add(st);
+      }
+      _scheduleLocalDbSave(bumpVersion: _origin == 'mobile');
     }
+
+    _evaluateAssWriteAfterStroke(st);
   }
 
   void _fitToRedMargins() {
+    if (_zoomLocked) {
+      final midX = (_marginLeft + _marginRight) * 0.5;
+      setState(() => _frame.x = midX - _frame.w * 0.5);
+      _scheduleLocalDbSave(bumpVersion: false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          behavior: SnackBarBehavior.floating,
+          duration: Duration(seconds: 1),
+          content: Text('Centered on Red Margins (Zoom Locked)'),
+        ),
+      );
+      return;
+    }
     final span = math.max(320.0, (_marginRight - _marginLeft) + 48.0);
     setState(() {
       _frame.x = _marginLeft - 24.0;
       _frame.w = span;
       _frame.h = span * 9.0 / 16.0;
     });
-    if (!_isReadOnly && widget.ws.connected) {
+    if (_liveSync && widget.ws.connected) {
       widget.ws.send({
         't': 'frame',
         if (_boardId != null) 'board_id': _boardId,
         'frame': _frame.toJson(),
       });
+    } else if (widget.ws.connected) {
+      _deferredFrameDirty = true;
+      _scheduleDeferredSync();
     }
+    _scheduleLocalDbSave(bumpVersion: false);
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(
         behavior: SnackBarBehavior.floating,
@@ -668,6 +1023,7 @@ class _PadScreenState extends State<PadScreen> {
   }
 
   Future<void> _exportBoardPdf() async {
+    _flushDeferredSync(showToast: false);
     final res = MBoardPdfGenerator.generateBoardPdf(
       title: _boardTitle,
       paperStyle: _paperStyle,
@@ -689,6 +1045,9 @@ class _PadScreenState extends State<PadScreen> {
 
   void _cancelLocalStrokeIfTiny() {
     if (_activeLocalStroke != null && _activeLocalStroke!.points.length <= 3) {
+      if (_liveSync && widget.ws.connected) {
+        widget.ws.send({'t': 's_abort', 'id': _activeLocalStroke!.id});
+      }
       _activeLocalStroke = null;
       _pendingDeltaPts.clear();
       _drawingPointerId = null;
@@ -696,12 +1055,7 @@ class _PadScreenState extends State<PadScreen> {
   }
 
   void _shiftFrameDownLines() {
-    setState(() => _frame.y += 144.0);
-    widget.ws.send({
-      't': 'frame',
-      if (_boardId != null) 'board_id': _boardId,
-      'frame': _frame.toJson(),
-    });
+    _smoothGlideFrameY(144.0);
   }
 
   Future<void> _scanQrFromPad() async {
@@ -843,8 +1197,8 @@ class _PadScreenState extends State<PadScreen> {
                 ),
               ),
 
-              // ── READ-ONLY BANNER (GATEWAY BOARD VIEWED OFFLINE) ──
-              if (_isReadOnly)
+              // ── NON-BLOCKING CONFLICT RISK INDICATOR (GATEWAY BOARD OFFLINE) ──
+              if (_isConflictRisk)
                 Positioned(
                   bottom: 12,
                   left: 0,
@@ -855,7 +1209,7 @@ class _PadScreenState extends State<PadScreen> {
                       decoration: BoxDecoration(
                         color: const Color(0xF5FEF3C7),
                         borderRadius: BorderRadius.circular(999),
-                        border: Border.all(color: const Color(0x88D97706), width: 1.2),
+                        border: Border.all(color: const Color(0xAAD97706), width: 1.3),
                         boxShadow: const [
                           BoxShadow(
                             color: Color(0x181B2432),
@@ -864,17 +1218,87 @@ class _PadScreenState extends State<PadScreen> {
                           ),
                         ],
                       ),
-                      child: const Row(
+                      child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Icon(Icons.lock_rounded, size: 14, color: Color(0xFF92400E)),
-                          SizedBox(width: 6),
+                          const Icon(Icons.warning_amber_rounded, size: 15, color: Color(0xFF92400E)),
+                          const SizedBox(width: 6),
                           Text(
-                            'Gateway Board • Read-Only Offline (Drag to Pan • Connect to Edit)',
-                            style: TextStyle(
+                            _offlinePendingItems.isNotEmpty
+                                ? 'Gateway Offline • ${_offlinePendingItems.length} risky edit(s) will append below last ink on sync'
+                                : 'Gateway Offline • Edits are risky & will append below last ink on sync',
+                            style: const TextStyle(
                               color: Color(0xFF92400E),
-                              fontSize: 11.5,
+                              fontSize: 11.2,
                               fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+
+              // ── ASSWRITE SMOOTH AUTO-SCROLL [UNDO] FLOATING PILL ──
+              if (_showAssWriteChip)
+                Positioned(
+                  bottom: _isConflictRisk ? 48 : 14,
+                  left: 0,
+                  right: 0,
+                  child: Center(
+                    child: Container(
+                      padding: const EdgeInsets.fromLTRB(13, 6, 8, 6),
+                      decoration: BoxDecoration(
+                        color: const Color(0xEB1B2432),
+                        borderRadius: BorderRadius.circular(999),
+                        boxShadow: const [
+                          BoxShadow(
+                            color: Color(0x281B2432),
+                            blurRadius: 12,
+                            offset: Offset(0, 4),
+                          ),
+                        ],
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            '✦ assWrite +$_assWriteChipLines lines',
+                            style: const TextStyle(
+                              color: Color(0xFFFAF6EE),
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          GestureDetector(
+                            onTap: () {
+                              setState(() => _showAssWriteChip = false);
+                              if (_assWriteLastDeltaY > 0) {
+                                final back = -_assWriteLastDeltaY;
+                                _assWriteLastDeltaY = 0;
+                                _assWriteLastScrollMs = 0;
+                                _telUndos += 1;
+                                _smoothGlideFrameY(back);
+                              }
+                            },
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 9,
+                                vertical: 3,
+                              ),
+                              decoration: BoxDecoration(
+                                color: const Color(0x33FFFFFF),
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                              child: const Text(
+                                'Undo',
+                                style: TextStyle(
+                                  color: Color(0xFFFEF3C7),
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
                             ),
                           ),
                         ],
@@ -1027,26 +1451,31 @@ class _PadScreenState extends State<PadScreen> {
                             ),
                           ),
                         ),
-                        const Spacer(),
-                        // Main floating pen & ink pill
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 8, vertical: 4),
-                          decoration: BoxDecoration(
-                            color: const Color(0xEBFFFDF8),
-                            borderRadius: BorderRadius.circular(16),
-                            border: Border.all(color: const Color(0x241B2432)),
-                            boxShadow: const [
-                              BoxShadow(
-                                color: Color(0x181B2432),
-                                blurRadius: 12,
-                                offset: Offset(0, 4),
+                        const SizedBox(width: 8),
+                        // Main floating pen & ink pill (horizontally scrollable on narrow screens)
+                        Flexible(
+                          child: Align(
+                            alignment: Alignment.centerRight,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 8, vertical: 4),
+                              decoration: BoxDecoration(
+                                color: const Color(0xEBFFFDF8),
+                                borderRadius: BorderRadius.circular(16),
+                                border: Border.all(color: const Color(0x241B2432)),
+                                boxShadow: const [
+                                  BoxShadow(
+                                    color: Color(0x181B2432),
+                                    blurRadius: 12,
+                                    offset: Offset(0, 4),
+                                  ),
+                                ],
                               ),
-                            ],
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
+                              child: SingleChildScrollView(
+                                scrollDirection: Axis.horizontal,
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
                               _ToolChip(
                                 icon: Icons.edit_rounded,
                                 label: 'Fine',
@@ -1100,7 +1529,7 @@ class _PadScreenState extends State<PadScreen> {
                                 icon: Icons.undo_rounded,
                                 tooltip: 'Undo',
                                 onTap: () {
-                                  if (_isReadOnly) return;
+                                  _flushDeferredSync(showToast: false);
                                   if (widget.ws.connected) {
                                     widget.ws.send({
                                       't': 'undo',
@@ -1109,7 +1538,7 @@ class _PadScreenState extends State<PadScreen> {
                                   } else if (_localUndoStack.isNotEmpty) {
                                     _localRedoStack.add(List<BoardItem>.from(_items));
                                     setState(() => _items = _localUndoStack.removeLast());
-                                    unawaited(_persistLocalState(backupIfMobile: false));
+                                    _scheduleLocalDbSave(bumpVersion: _origin == 'mobile');
                                   }
                                 },
                               ),
@@ -1117,7 +1546,7 @@ class _PadScreenState extends State<PadScreen> {
                                 icon: Icons.redo_rounded,
                                 tooltip: 'Redo',
                                 onTap: () {
-                                  if (_isReadOnly) return;
+                                  _flushDeferredSync(showToast: false);
                                   if (widget.ws.connected) {
                                     widget.ws.send({
                                       't': 'redo',
@@ -1126,8 +1555,74 @@ class _PadScreenState extends State<PadScreen> {
                                   } else if (_localRedoStack.isNotEmpty) {
                                     _localUndoStack.add(List<BoardItem>.from(_items));
                                     setState(() => _items = _localRedoStack.removeLast());
-                                    unawaited(_persistLocalState(backupIfMobile: false));
+                                    _scheduleLocalDbSave(bumpVersion: _origin == 'mobile');
                                   }
+                                },
+                              ),
+                              _IconBtn(
+                                icon: Icons.sync_rounded,
+                                active: _deferredPendingCount > 0,
+                                tooltip: _deferredPendingCount > 0
+                                    ? 'Sync $_deferredPendingCount buffered edit(s) now'
+                                    : 'Sync Now (Deferred Sync active)',
+                                onTap: () => _flushDeferredSync(showToast: true),
+                              ),
+                              _IconBtn(
+                                icon: Icons.bolt_rounded,
+                                active: _liveSync,
+                                tooltip: _liveSync
+                                    ? 'Live Sync ON — tap for fast Deferred Sync'
+                                    : 'Deferred Sync — tap to enable real-time Live Sync',
+                                onTap: () {
+                                  setState(() => _liveSync = !_liveSync);
+                                  if (_liveSync) _flushDeferredSync(showToast: false);
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(
+                                      behavior: SnackBarBehavior.floating,
+                                      duration: const Duration(seconds: 1),
+                                      content: Text(
+                                        _liveSync
+                                            ? '⚡ Live Sync ON — real-time stroke projection'
+                                            : '✓ Deferred Sync ON — calm fast local writing',
+                                      ),
+                                    ),
+                                  );
+                                },
+                              ),
+                              _IconBtn(
+                                icon: Icons.auto_awesome_rounded,
+                                active: _assWriteEnabled,
+                                tooltip: _assWriteEnabled
+                                    ? 'assWrite Auto-Scroll ON — tap to pause'
+                                    : 'assWrite Auto-Scroll OFF — tap to enable',
+                                onTap: () async {
+                                  setState(() => _assWriteEnabled = !_assWriteEnabled);
+                                  if (!_assWriteEnabled) _cancelAssWriteMotion();
+                                  try {
+                                    final prefs = await SharedPreferences.getInstance();
+                                    await prefs.setString(
+                                      _kAssWriteCfgKey,
+                                      jsonEncode({
+                                        'enabled': _assWriteEnabled,
+                                        'trigger_zone_pct': _assWriteTriggerPct,
+                                        'dwell_ms': _assWriteDwellMs,
+                                        'scroll_lines': _assWriteScrollLines,
+                                        'cooldown_ms': _assWriteCooldownMs,
+                                      }),
+                                    );
+                                  } catch (_) {}
+                                  if (!context.mounted) return;
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(
+                                      behavior: SnackBarBehavior.floating,
+                                      duration: const Duration(seconds: 1),
+                                      content: Text(
+                                        _assWriteEnabled
+                                            ? '✦ assWrite ON — smooth auto-scroll when writing near bottom'
+                                            : '✦ assWrite paused',
+                                      ),
+                                    ),
+                                  );
                                 },
                               ),
                               _IconBtn(
@@ -1191,10 +1686,13 @@ class _PadScreenState extends State<PadScreen> {
                             ],
                           ),
                         ),
-                      ],
+                      ),
                     ),
                   ),
-                ),
+                ],
+              ),
+            ),
+          ),
             ],
           );
         },

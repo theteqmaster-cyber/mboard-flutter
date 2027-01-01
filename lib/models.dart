@@ -228,29 +228,42 @@ class BoardPreview {
       };
 }
 
-/// Pure origin-ownership access policy shared across UI, sync & unit tests.
-/// - Mobile-origin boards live on Phone (Read+Write offline; PC can edit ONLY when Phone connected).
-/// - Gateway-origin boards live on Gateway PC (Phone can view offline READ-ONLY; editable ONLY when connected).
+/// Origin-ownership & non-blocking conflict-risk policy shared across UI, sync & unit tests.
+/// - NEVER locks out editing on PC or Mobile when disconnected!
+/// - Instead surfaces a clear visual danger warning (`isConflictRisk*`).
+/// - Risky offline edits save cleanly and append below last ink on the next sync.
 class BoardAccessPolicy {
   static String normalizeOrigin(String? raw) {
     return (raw ?? '').toLowerCase().trim() == 'mobile' ? 'mobile' : 'gateway';
   }
 
-  static bool canEditOnMobile({
+  /// True when Mobile is editing a Gateway-origin board while disconnected.
+  static bool isConflictRiskOnMobile({
     required String origin,
     required bool gatewayConnected,
   }) {
-    if (normalizeOrigin(origin) == 'mobile') return true;
-    return gatewayConnected;
+    return normalizeOrigin(origin) == 'gateway' && !gatewayConnected;
   }
+
+  /// True when Gateway PC is editing a Mobile-origin board while Phone is disconnected.
+  static bool isConflictRiskOnGateway({
+    required String origin,
+    required bool mobileConnected,
+  }) {
+    return normalizeOrigin(origin) == 'mobile' && !mobileConnected;
+  }
+
+  static bool canEditOnMobile({
+    required String origin,
+    required bool gatewayConnected,
+  }) =>
+      true;
 
   static bool canEditOnGateway({
     required String origin,
     required bool mobileConnected,
-  }) {
-    if (normalizeOrigin(origin) == 'gateway') return true;
-    return mobileConnected;
-  }
+  }) =>
+      true;
 }
 
 class BoardSummary {
@@ -339,6 +352,8 @@ class LocalBoardRecord {
   double marginRight;
   bool deleted;
   List<BoardItem> items;
+  List<BoardItem> offlinePendingItems;
+  int offlineBaseVersion;
   BoardFrame frame;
   final String createdAt;
   String updatedAt;
@@ -354,10 +369,13 @@ class LocalBoardRecord {
     this.marginRight = 516.0,
     this.deleted = false,
     List<BoardItem>? items,
+    List<BoardItem>? offlinePendingItems,
+    this.offlineBaseVersion = 0,
     BoardFrame? frame,
     required this.createdAt,
     required this.updatedAt,
   })  : items = items ?? [],
+        offlinePendingItems = offlinePendingItems ?? [],
         frame = frame ??
             (origin == 'mobile'
                 ? BoardFrame(x: 0, y: 48, w: 540, h: 304)

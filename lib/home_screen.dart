@@ -262,18 +262,6 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _openRenameBoardDialog(BoardSummary board) {
-    if (!BoardAccessPolicy.canEditOnMobile(
-      origin: board.origin,
-      gatewayConnected: widget.ws.connected,
-    )) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          behavior: SnackBarBehavior.floating,
-          content: Text('🔒 Connect to Gateway PC to rename a Gateway-origin board.'),
-        ),
-      );
-      return;
-    }
     final ctrl = TextEditingController(text: board.title);
     showDialog<void>(
       context: context,
@@ -317,18 +305,6 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _confirmDeleteBoard(BoardSummary board) {
-    if (!BoardAccessPolicy.canEditOnMobile(
-      origin: board.origin,
-      gatewayConnected: widget.ws.connected,
-    )) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          behavior: SnackBarBehavior.floating,
-          content: Text('🔒 Connect to Gateway PC to delete a Gateway-origin board.'),
-        ),
-      );
-      return;
-    }
     if (widget.ws.boards.length <= 1) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Keep at least one diary board.')),
@@ -1050,14 +1026,14 @@ class _HomeScreenState extends State<HomeScreen> {
                       }
                       final b = filteredBoards[idx];
                       final isActive = b.id == ws.activeBoardId;
-                      final isReadOnly = !BoardAccessPolicy.canEditOnMobile(
+                      final isConflictRisk = BoardAccessPolicy.isConflictRiskOnMobile(
                         origin: b.origin,
                         gatewayConnected: connected,
                       );
                       return _BoardGalleryCard(
                         board: b,
                         isActive: isActive,
-                        isReadOnly: isReadOnly,
+                        isConflictRisk: isConflictRisk,
                         updatedLabel: _formatUpdated(b.updatedAt),
                         onTap: () => _enterBoard(
                           boardId: b.id,
@@ -1083,7 +1059,7 @@ class _HomeScreenState extends State<HomeScreen> {
 class _BoardGalleryCard extends StatelessWidget {
   final BoardSummary board;
   final bool isActive;
-  final bool isReadOnly;
+  final bool isConflictRisk;
   final String updatedLabel;
   final VoidCallback onTap;
   final VoidCallback onExportPdf;
@@ -1093,7 +1069,7 @@ class _BoardGalleryCard extends StatelessWidget {
   const _BoardGalleryCard({
     required this.board,
     required this.isActive,
-    required this.isReadOnly,
+    required this.isConflictRisk,
     required this.updatedLabel,
     required this.onTap,
     required this.onExportPdf,
@@ -1178,20 +1154,24 @@ class _BoardGalleryCard extends StatelessWidget {
                       decoration: BoxDecoration(
                         color: board.isMobileOrigin
                             ? const Color(0xEEFEF3C7)
-                            : const Color(0xEEDBEAFE),
+                            : (isConflictRisk
+                                ? const Color(0xEEFEF3C7)
+                                : const Color(0xEEDBEAFE)),
                         borderRadius: BorderRadius.circular(999),
                         border: Border.all(
                           color: board.isMobileOrigin
                               ? const Color(0x88B47A2A)
-                              : const Color(0x661D4ED8),
+                              : (isConflictRisk
+                                  ? const Color(0xAAD97706)
+                                  : const Color(0x661D4ED8)),
                         ),
                       ),
                       child: Text(
                         board.isMobileOrigin
                             ? '📱 Mobile'
-                            : (isReadOnly ? '🔒 PC • View' : '💻 PC'),
+                            : (isConflictRisk ? '⚠ PC • Risk' : '💻 PC'),
                         style: TextStyle(
-                          color: board.isMobileOrigin
+                          color: (board.isMobileOrigin || isConflictRisk)
                               ? const Color(0xFF92400E)
                               : const Color(0xFF1E40AF),
                           fontSize: 9.2,

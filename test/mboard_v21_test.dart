@@ -6,38 +6,42 @@ import 'package:mboard_flutter/models.dart';
 import 'package:mboard_flutter/review_service.dart';
 
 void main() {
-  group('BoardAccessPolicy — Distributed Origin Ownership & Read-Only Locks', () {
-    test('enforces exact Read-Only matrix for Gateway vs Mobile origin boards', () {
+  group('BoardAccessPolicy — Non-Blocking Conflict Risk Indicators', () {
+    test('never blocks editing while flagging exact offline cross-origin danger states', () {
       // Gateway-origin board
       expect(
-        BoardAccessPolicy.canEditOnMobile(origin: 'gateway', gatewayConnected: true),
+        BoardAccessPolicy.canEditOnMobile(origin: 'gateway', gatewayConnected: false),
         isTrue,
       );
       expect(
-        BoardAccessPolicy.canEditOnMobile(origin: 'gateway', gatewayConnected: false),
+        BoardAccessPolicy.isConflictRiskOnMobile(origin: 'gateway', gatewayConnected: false),
+        isTrue,
+      );
+      expect(
+        BoardAccessPolicy.isConflictRiskOnMobile(origin: 'gateway', gatewayConnected: true),
         isFalse,
       );
       expect(
-        BoardAccessPolicy.canEditOnGateway(origin: 'gateway', mobileConnected: false),
-        isTrue,
+        BoardAccessPolicy.isConflictRiskOnGateway(origin: 'gateway', mobileConnected: false),
+        isFalse,
       );
 
       // Mobile-origin board
       expect(
-        BoardAccessPolicy.canEditOnMobile(origin: 'mobile', gatewayConnected: false),
-        isTrue,
-      );
-      expect(
-        BoardAccessPolicy.canEditOnMobile(origin: 'mobile', gatewayConnected: true),
-        isTrue,
-      );
-      expect(
         BoardAccessPolicy.canEditOnGateway(origin: 'mobile', mobileConnected: false),
+        isTrue,
+      );
+      expect(
+        BoardAccessPolicy.isConflictRiskOnGateway(origin: 'mobile', mobileConnected: false),
+        isTrue,
+      );
+      expect(
+        BoardAccessPolicy.isConflictRiskOnGateway(origin: 'mobile', mobileConnected: true),
         isFalse,
       );
       expect(
-        BoardAccessPolicy.canEditOnGateway(origin: 'mobile', mobileConnected: true),
-        isTrue,
+        BoardAccessPolicy.isConflictRiskOnMobile(origin: 'mobile', gatewayConnected: false),
+        isFalse,
       );
     });
   });
