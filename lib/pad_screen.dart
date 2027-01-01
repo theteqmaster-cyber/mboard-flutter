@@ -87,6 +87,7 @@ class _PadScreenState extends State<PadScreen>
   PadTool _tool = PadTool.fineNib;
   DiaryInkPreset _ink = DiaryInkPreset.palette.first;
   bool _toolbarCollapsed = false;
+  bool _inkPaletteOpen = false;
   bool _panLocked = true; // Locked by default so palm touches never shift page
   bool _zoomLocked = false; // Lock Current Zoom: pan-only smooth writing!
 
@@ -771,6 +772,7 @@ class _PadScreenState extends State<PadScreen>
   // ── RAW ZERO-LATENCY POINTER HANDLERS (NON-BLOCKING + DEFERRED SYNC + ASSWRITE) ──
   void _onPointerDown(PointerDownEvent e) {
     _cancelAssWriteMotion();
+    if (_inkPaletteOpen) setState(() => _inkPaletteOpen = false);
     _activePointers[e.pointer] = e.localPosition;
 
     if (_activePointers.length == 2 && !_panLocked) {
@@ -1068,93 +1070,351 @@ class _PadScreenState extends State<PadScreen>
     }
   }
 
+  Future<void> _setAssWriteEnabled(bool next) async {
+    setState(() => _assWriteEnabled = next);
+    if (!next) _cancelAssWriteMotion();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        _kAssWriteCfgKey,
+        jsonEncode({
+          'enabled': _assWriteEnabled,
+          'trigger_zone_pct': _assWriteTriggerPct,
+          'dwell_ms': _assWriteDwellMs,
+          'scroll_lines': _assWriteScrollLines,
+          'cooldown_ms': _assWriteCooldownMs,
+        }),
+      );
+    } catch (_) {}
+  }
+
+  void _openControlsSheet() {
+    if (_inkPaletteOpen) setState(() => _inkPaletteOpen = false);
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFFFFFDF8),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheet) => SafeArea(
+          top: false,
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(18, 12, 18, 18),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Center(
+                  child: Container(
+                    width: 38,
+                    height: 4,
+                    margin: const EdgeInsets.only(bottom: 10),
+                    decoration: BoxDecoration(
+                      color: const Color(0x281B2432),
+                      borderRadius: BorderRadius.circular(99),
+                    ),
+                  ),
+                ),
+                const Text(
+                  'Studio, Camera & Sync Controls',
+                  style: TextStyle(
+                    color: Color(0xFF1B2432),
+                    fontSize: 15.5,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                // Quick Action Row: Sync Now, Fit Margins, Export PDF
+                Row(
+                  children: [
+                    Expanded(
+                      child: FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: _deferredPendingCount > 0
+                              ? const Color(0xFFD97706)
+                              : const Color(0xFF1B2432),
+                          foregroundColor: const Color(0xFFFAF6EE),
+                          padding: const EdgeInsets.symmetric(vertical: 10),
+                        ),
+                        onPressed: () {
+                          Navigator.pop(ctx);
+                          _flushDeferredSync(showToast: true);
+                        },
+                        icon: const Icon(Icons.sync_rounded, size: 17),
+                        label: Text(
+                          _deferredPendingCount > 0
+                              ? 'Sync ($_deferredPendingCount)'
+                              : 'Synced',
+                          style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: const Color(0xFF1B2432),
+                          padding: const EdgeInsets.symmetric(vertical: 10),
+                        ),
+                        onPressed: () {
+                          Navigator.pop(ctx);
+                          _fitToRedMargins();
+                        },
+                        icon: const Icon(Icons.fit_screen_rounded, size: 17),
+                        label: const Text(
+                          'Margins',
+                          style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: const Color(0xFF1D4ED8),
+                          side: const BorderSide(color: Color(0x551D4ED8)),
+                          padding: const EdgeInsets.symmetric(vertical: 10),
+                        ),
+                        onPressed: () {
+                          Navigator.pop(ctx);
+                          _exportBoardPdf();
+                        },
+                        icon: const Icon(Icons.picture_as_pdf_rounded, size: 17),
+                        label: const Text(
+                          'PDF',
+                          style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                SwitchListTile.adaptive(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  activeThumbColor: const Color(0xFF059669),
+                  title: const Text(
+                    '✦ assWrite Auto-Scroll (Offline)',
+                    style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5),
+                  ),
+                  subtitle: const Text(
+                    'Glides smoothly down when writing reaches bottom of screen',
+                    style: TextStyle(fontSize: 11.5),
+                  ),
+                  value: _assWriteEnabled,
+                  onChanged: (v) async {
+                    setSheet(() {});
+                    await _setAssWriteEnabled(v);
+                    setSheet(() {});
+                  },
+                ),
+                SwitchListTile.adaptive(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  activeThumbColor: const Color(0xFF059669),
+                  title: const Text(
+                    '⚡ Live Real-Time Sync',
+                    style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5),
+                  ),
+                  subtitle: Text(
+                    _liveSync
+                        ? 'Streaming every stroke live to PC'
+                        : 'OFF (Recommended): Fast local writing + calm batch sync',
+                    style: const TextStyle(fontSize: 11.5),
+                  ),
+                  value: _liveSync,
+                  onChanged: (v) {
+                    setState(() => _liveSync = v);
+                    if (v) _flushDeferredSync(showToast: false);
+                    setSheet(() {});
+                  },
+                ),
+                SwitchListTile.adaptive(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  activeThumbColor: const Color(0xFF1D4ED8),
+                  title: const Text(
+                    '🔒 Lock Current Zoom (Pan-Only)',
+                    style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5),
+                  ),
+                  subtitle: const Text(
+                    '2-finger drag pans smoothly without changing zoom level',
+                    style: TextStyle(fontSize: 11.5),
+                  ),
+                  value: _zoomLocked,
+                  onChanged: (v) {
+                    setState(() {
+                      _zoomLocked = v;
+                      if (v) _panLocked = false;
+                    });
+                    setSheet(() {});
+                  },
+                ),
+                SwitchListTile.adaptive(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  activeThumbColor: const Color(0xFF1D4ED8),
+                  title: const Text(
+                    '✋ 2-Finger Pan Enabled',
+                    style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5),
+                  ),
+                  subtitle: const Text(
+                    'Turn OFF to lock palm against accidental canvas shifts',
+                    style: TextStyle(fontSize: 11.5),
+                  ),
+                  value: !_panLocked,
+                  onChanged: (v) {
+                    setState(() => _panLocked = !v);
+                    setSheet(() {});
+                  },
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   void _openHostSettingsDialog() {
+    if (_inkPaletteOpen) setState(() => _inkPaletteOpen = false);
     final ctrl = TextEditingController(text: widget.ws.hostDisplay);
     showDialog<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFFFFFDF8),
-        surfaceTintColor: Colors.transparent,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        title: const Text(
-          'mBoard PC Connection',
-          style: TextStyle(color: Color(0xFF1B2432), fontWeight: FontWeight.w800),
-        ),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                widget.ws.connected
-                    ? 'Linked to ${widget.ws.hostDisplay}${widget.ws.latencyMs != null ? ' • ${widget.ws.latencyMs}ms' : ''}'
-                    : widget.ws.statusMessage,
-                style: const TextStyle(color: Color(0xFF5A6475), fontSize: 12.5),
-              ),
-              const SizedBox(height: 12),
-              Row(
-                children: [
-                  Expanded(
-                    child: FilledButton.icon(
-                      style: FilledButton.styleFrom(
-                        backgroundColor: const Color(0xFF059669),
-                        foregroundColor: Colors.white,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          backgroundColor: const Color(0xFFFFFDF8),
+          surfaceTintColor: Colors.transparent,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+          title: const Text(
+            'mBoard PC Connection & Sync',
+            style: TextStyle(color: Color(0xFF1B2432), fontWeight: FontWeight.w800),
+          ),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  widget.ws.connected
+                      ? 'Linked to ${widget.ws.hostDisplay}${widget.ws.latencyMs != null ? ' • ${widget.ws.latencyMs}ms' : ''}'
+                      : widget.ws.statusMessage,
+                  style: const TextStyle(color: Color(0xFF5A6475), fontSize: 12.5),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: _deferredPendingCount > 0
+                              ? const Color(0xFFD97706)
+                              : const Color(0xFF1B2432),
+                          foregroundColor: Colors.white,
+                        ),
+                        onPressed: () {
+                          Navigator.pop(ctx);
+                          _flushDeferredSync(showToast: true);
+                        },
+                        icon: const Icon(Icons.sync_rounded, size: 17),
+                        label: Text(
+                          _deferredPendingCount > 0
+                              ? 'Sync ($_deferredPendingCount)'
+                              : 'Synced',
+                        ),
                       ),
-                      onPressed: () {
-                        Navigator.pop(ctx);
-                        _scanQrFromPad();
-                      },
-                      icon: const Icon(Icons.qr_code_scanner_rounded, size: 17),
-                      label: const Text('Scan PC QR'),
                     ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: () {
-                        Navigator.pop(ctx);
-                        widget.ws.discoverAndConnect(forceScan: true);
-                      },
-                      icon: const Icon(Icons.radar_rounded, size: 17),
-                      label: const Text('Auto-Find'),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: _liveSync
+                              ? const Color(0xFF047857)
+                              : const Color(0xFF334155),
+                          side: BorderSide(
+                            color: _liveSync
+                                ? const Color(0xFF059669)
+                                : const Color(0x441B2432),
+                          ),
+                        ),
+                        onPressed: () {
+                          setState(() => _liveSync = !_liveSync);
+                          if (_liveSync) _flushDeferredSync(showToast: false);
+                          setDlg(() {});
+                        },
+                        icon: const Icon(Icons.bolt_rounded, size: 17),
+                        label: Text(_liveSync ? 'Live: ON' : 'Live: OFF'),
+                      ),
                     ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: ctrl,
-                style: const TextStyle(color: Color(0xFF1B2432)),
-                decoration: InputDecoration(
-                  hintText: '192.168.0.10:8790',
-                  filled: true,
-                  fillColor: const Color(0xFFF3EDE1),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(12),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: const Color(0xFF059669),
+                          foregroundColor: Colors.white,
+                        ),
+                        onPressed: () {
+                          Navigator.pop(ctx);
+                          _scanQrFromPad();
+                        },
+                        icon: const Icon(Icons.qr_code_scanner_rounded, size: 17),
+                        label: const Text('Scan PC QR'),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () {
+                          Navigator.pop(ctx);
+                          widget.ws.discoverAndConnect(forceScan: true);
+                        },
+                        icon: const Icon(Icons.radar_rounded, size: 17),
+                        label: const Text('Auto-Find'),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: ctrl,
+                  style: const TextStyle(color: Color(0xFF1B2432)),
+                  decoration: InputDecoration(
+                    hintText: '192.168.0.10:8790',
+                    filled: true,
+                    fillColor: const Color(0xFFF3EDE1),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
                   ),
                 ),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: const Color(0xFF1B2432),
-              foregroundColor: const Color(0xFFFAF6EE),
+              ],
             ),
-            onPressed: () {
-              final v = ctrl.text.trim();
-              Navigator.pop(ctx);
-              if (v.isNotEmpty) widget.ws.pairFromRawInput(v);
-            },
-            child: const Text('Connect'),
           ),
-        ],
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: const Color(0xFF1B2432),
+                foregroundColor: const Color(0xFFFAF6EE),
+              ),
+              onPressed: () {
+                final v = ctrl.text.trim();
+                Navigator.pop(ctx);
+                if (v.isNotEmpty) widget.ws.pairFromRawInput(v);
+              },
+              child: const Text('Connect'),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -1435,10 +1695,10 @@ class _PadScreenState extends State<PadScreen>
                                 const SizedBox(width: 7),
                                 Text(
                                   linkedPc
-                                      ? 'PC Live${ms != null ? " • ${ms}ms" : ""}'
-                                      : (connected
-                                          ? _boardTitle
-                                          : 'Offline • Pair QR'),
+                                      ? (_liveSync
+                                          ? '⚡ Live${ms != null ? " ${ms}ms" : ""}'
+                                          : 'PC${ms != null ? " ${ms}ms" : ""}')
+                                      : (connected ? 'Synced' : 'Offline'),
                                   style: TextStyle(
                                     color: linkedPc
                                         ? const Color(0xFF047857)
@@ -1447,18 +1707,39 @@ class _PadScreenState extends State<PadScreen>
                                     fontWeight: FontWeight.w700,
                                   ),
                                 ),
+                                if (_deferredPendingCount > 0) ...[
+                                  const SizedBox(width: 6),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 5,
+                                      vertical: 1,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFFD97706),
+                                      borderRadius: BorderRadius.circular(999),
+                                    ),
+                                    child: Text(
+                                      '↻$_deferredPendingCount',
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w800,
+                                      ),
+                                    ),
+                                  ),
+                                ],
                               ],
                             ),
                           ),
                         ),
                         const SizedBox(width: 8),
-                        // Main floating pen & ink pill (horizontally scrollable on narrow screens)
+                        // Main floating pen & ink pill (strictly writing actions — zero overcrowding!)
                         Flexible(
                           child: Align(
                             alignment: Alignment.centerRight,
                             child: Container(
                               padding: const EdgeInsets.symmetric(
-                                  horizontal: 8, vertical: 4),
+                                  horizontal: 7, vertical: 4),
                               decoration: BoxDecoration(
                                 color: const Color(0xEBFFFDF8),
                                 borderRadius: BorderRadius.circular(16),
@@ -1476,223 +1757,207 @@ class _PadScreenState extends State<PadScreen>
                                 child: Row(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
-                              _ToolChip(
-                                icon: Icons.edit_rounded,
-                                label: 'Fine',
-                                active: _tool == PadTool.fineNib,
-                                onTap: () => setState(() => _tool = PadTool.fineNib),
-                              ),
-                              _ToolChip(
-                                icon: Icons.brush_rounded,
-                                label: 'Pen',
-                                active: _tool == PadTool.pen,
-                                onTap: () => setState(() => _tool = PadTool.pen),
-                              ),
-                              _ToolChip(
-                                icon: Icons.border_color_rounded,
-                                active: _tool == PadTool.highlighter,
-                                onTap: () =>
-                                    setState(() => _tool = PadTool.highlighter),
-                              ),
-                              _ToolChip(
-                                icon: Icons.cleaning_services_rounded,
-                                active: _tool == PadTool.eraser,
-                                onTap: () => setState(() => _tool = PadTool.eraser),
-                              ),
-                              _divider(),
-                              for (final p in DiaryInkPreset.palette)
-                                GestureDetector(
-                                  onTap: () => setState(() {
-                                    _ink = p;
-                                    if (_tool == PadTool.eraser) {
-                                      _tool = PadTool.fineNib;
-                                    }
-                                  }),
-                                  child: Container(
-                                    width: 21,
-                                    height: 21,
-                                    margin: const EdgeInsets.symmetric(horizontal: 3),
-                                    decoration: BoxDecoration(
-                                      color: p.color,
-                                      shape: BoxShape.circle,
-                                      border: Border.all(
-                                        color: _ink.hex == p.hex
-                                            ? const Color(0xFF1B2432)
-                                            : Colors.white,
-                                        width: _ink.hex == p.hex ? 2.4 : 1.5,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              _divider(),
-                              _IconBtn(
-                                icon: Icons.undo_rounded,
-                                tooltip: 'Undo',
-                                onTap: () {
-                                  _flushDeferredSync(showToast: false);
-                                  if (widget.ws.connected) {
-                                    widget.ws.send({
-                                      't': 'undo',
-                                      if (_boardId != null) 'board_id': _boardId,
-                                    });
-                                  } else if (_localUndoStack.isNotEmpty) {
-                                    _localRedoStack.add(List<BoardItem>.from(_items));
-                                    setState(() => _items = _localUndoStack.removeLast());
-                                    _scheduleLocalDbSave(bumpVersion: _origin == 'mobile');
-                                  }
-                                },
-                              ),
-                              _IconBtn(
-                                icon: Icons.redo_rounded,
-                                tooltip: 'Redo',
-                                onTap: () {
-                                  _flushDeferredSync(showToast: false);
-                                  if (widget.ws.connected) {
-                                    widget.ws.send({
-                                      't': 'redo',
-                                      if (_boardId != null) 'board_id': _boardId,
-                                    });
-                                  } else if (_localRedoStack.isNotEmpty) {
-                                    _localUndoStack.add(List<BoardItem>.from(_items));
-                                    setState(() => _items = _localRedoStack.removeLast());
-                                    _scheduleLocalDbSave(bumpVersion: _origin == 'mobile');
-                                  }
-                                },
-                              ),
-                              _IconBtn(
-                                icon: Icons.sync_rounded,
-                                active: _deferredPendingCount > 0,
-                                tooltip: _deferredPendingCount > 0
-                                    ? 'Sync $_deferredPendingCount buffered edit(s) now'
-                                    : 'Sync Now (Deferred Sync active)',
-                                onTap: () => _flushDeferredSync(showToast: true),
-                              ),
-                              _IconBtn(
-                                icon: Icons.bolt_rounded,
-                                active: _liveSync,
-                                tooltip: _liveSync
-                                    ? 'Live Sync ON — tap for fast Deferred Sync'
-                                    : 'Deferred Sync — tap to enable real-time Live Sync',
-                                onTap: () {
-                                  setState(() => _liveSync = !_liveSync);
-                                  if (_liveSync) _flushDeferredSync(showToast: false);
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    SnackBar(
-                                      behavior: SnackBarBehavior.floating,
-                                      duration: const Duration(seconds: 1),
-                                      content: Text(
-                                        _liveSync
-                                            ? '⚡ Live Sync ON — real-time stroke projection'
-                                            : '✓ Deferred Sync ON — calm fast local writing',
-                                      ),
-                                    ),
-                                  );
-                                },
-                              ),
-                              _IconBtn(
-                                icon: Icons.auto_awesome_rounded,
-                                active: _assWriteEnabled,
-                                tooltip: _assWriteEnabled
-                                    ? 'assWrite Auto-Scroll ON — tap to pause'
-                                    : 'assWrite Auto-Scroll OFF — tap to enable',
-                                onTap: () async {
-                                  setState(() => _assWriteEnabled = !_assWriteEnabled);
-                                  if (!_assWriteEnabled) _cancelAssWriteMotion();
-                                  try {
-                                    final prefs = await SharedPreferences.getInstance();
-                                    await prefs.setString(
-                                      _kAssWriteCfgKey,
-                                      jsonEncode({
-                                        'enabled': _assWriteEnabled,
-                                        'trigger_zone_pct': _assWriteTriggerPct,
-                                        'dwell_ms': _assWriteDwellMs,
-                                        'scroll_lines': _assWriteScrollLines,
-                                        'cooldown_ms': _assWriteCooldownMs,
+                                    _ToolChip(
+                                      icon: Icons.edit_rounded,
+                                      label: 'Fine',
+                                      active: _tool == PadTool.fineNib,
+                                      onTap: () => setState(() {
+                                        _tool = PadTool.fineNib;
+                                        _inkPaletteOpen = false;
                                       }),
-                                    );
-                                  } catch (_) {}
-                                  if (!context.mounted) return;
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    SnackBar(
-                                      behavior: SnackBarBehavior.floating,
-                                      duration: const Duration(seconds: 1),
-                                      content: Text(
-                                        _assWriteEnabled
-                                            ? '✦ assWrite ON — smooth auto-scroll when writing near bottom'
-                                            : '✦ assWrite paused',
+                                    ),
+                                    _ToolChip(
+                                      icon: Icons.brush_rounded,
+                                      label: 'Pen',
+                                      active: _tool == PadTool.pen,
+                                      onTap: () => setState(() {
+                                        _tool = PadTool.pen;
+                                        _inkPaletteOpen = false;
+                                      }),
+                                    ),
+                                    _ToolChip(
+                                      icon: Icons.border_color_rounded,
+                                      active: _tool == PadTool.highlighter,
+                                      onTap: () => setState(() {
+                                        _tool = PadTool.highlighter;
+                                        _inkPaletteOpen = false;
+                                      }),
+                                    ),
+                                    _ToolChip(
+                                      icon: Icons.cleaning_services_rounded,
+                                      active: _tool == PadTool.eraser,
+                                      onTap: () => setState(() {
+                                        _tool = PadTool.eraser;
+                                        _inkPaletteOpen = false;
+                                      }),
+                                    ),
+                                    _divider(),
+                                    // 1 Compact Ink Swatch Trigger -> Floating 6-Ink Palette Popover
+                                    Tooltip(
+                                      message: 'Choose Ink Color',
+                                      child: GestureDetector(
+                                        onTap: () => setState(
+                                          () => _inkPaletteOpen = !_inkPaletteOpen,
+                                        ),
+                                        child: Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 6,
+                                            vertical: 4,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: _inkPaletteOpen
+                                                ? const Color(0x1E1D4ED8)
+                                                : const Color(0x101B2432),
+                                            borderRadius: BorderRadius.circular(10),
+                                          ),
+                                          child: Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Container(
+                                                width: 18,
+                                                height: 18,
+                                                decoration: BoxDecoration(
+                                                  color: _ink.color,
+                                                  shape: BoxShape.circle,
+                                                  border: Border.all(
+                                                    color: Colors.white,
+                                                    width: 1.8,
+                                                  ),
+                                                ),
+                                              ),
+                                              const SizedBox(width: 2),
+                                              const Icon(
+                                                Icons.arrow_drop_down_rounded,
+                                                size: 16,
+                                                color: Color(0xFF334155),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
                                       ),
                                     ),
-                                  );
-                                },
-                              ),
-                              _IconBtn(
-                                icon: Icons.keyboard_double_arrow_down_rounded,
-                                tooltip: 'Next diary lines',
-                                onTap: _shiftFrameDownLines,
-                              ),
-                              _IconBtn(
-                                icon: _panLocked
-                                    ? Icons.pan_tool_alt_outlined
-                                    : Icons.open_with_rounded,
-                                active: !_panLocked,
-                                tooltip: _panLocked
-                                    ? 'Enable 2-finger pan'
-                                    : 'Lock palm / pan',
-                                onTap: () =>
-                                    setState(() => _panLocked = !_panLocked),
-                              ),
-                              _IconBtn(
-                                icon: _zoomLocked
-                                    ? Icons.zoom_in_map_rounded
-                                    : Icons.zoom_out_map_rounded,
-                                active: _zoomLocked,
-                                tooltip: _zoomLocked
-                                    ? 'Zoom Locked (Pan-Only) — Tap to Unlock'
-                                    : 'Lock Current Zoom (Pan-Only Writing)',
-                                onTap: () {
-                                  setState(() {
-                                    _zoomLocked = !_zoomLocked;
-                                    if (_zoomLocked) _panLocked = false;
-                                  });
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    SnackBar(
-                                      behavior: SnackBarBehavior.floating,
-                                      duration: const Duration(seconds: 2),
-                                      content: Text(
-                                        _zoomLocked
-                                            ? '🔒 Current zoom locked — 2-finger drag pans smoothly without changing zoom'
-                                            : '🔓 Zoom unlocked — pinch freely to adjust scale',
-                                      ),
+                                    _divider(),
+                                    _IconBtn(
+                                      icon: Icons.undo_rounded,
+                                      tooltip: 'Undo',
+                                      onTap: () {
+                                        _flushDeferredSync(showToast: false);
+                                        if (widget.ws.connected) {
+                                          widget.ws.send({
+                                            't': 'undo',
+                                            if (_boardId != null) 'board_id': _boardId,
+                                          });
+                                        } else if (_localUndoStack.isNotEmpty) {
+                                          _localRedoStack.add(List<BoardItem>.from(_items));
+                                          setState(() => _items = _localUndoStack.removeLast());
+                                          _scheduleLocalDbSave(bumpVersion: _origin == 'mobile');
+                                        }
+                                      },
                                     ),
-                                  );
-                                },
+                                    _IconBtn(
+                                      icon: Icons.redo_rounded,
+                                      tooltip: 'Redo',
+                                      onTap: () {
+                                        _flushDeferredSync(showToast: false);
+                                        if (widget.ws.connected) {
+                                          widget.ws.send({
+                                            't': 'redo',
+                                            if (_boardId != null) 'board_id': _boardId,
+                                          });
+                                        } else if (_localRedoStack.isNotEmpty) {
+                                          _localUndoStack.add(List<BoardItem>.from(_items));
+                                          setState(() => _items = _localRedoStack.removeLast());
+                                          _scheduleLocalDbSave(bumpVersion: _origin == 'mobile');
+                                        }
+                                      },
+                                    ),
+                                    _IconBtn(
+                                      icon: Icons.keyboard_double_arrow_down_rounded,
+                                      tooltip: 'Next diary lines',
+                                      onTap: _shiftFrameDownLines,
+                                    ),
+                                    _divider(),
+                                    _IconBtn(
+                                      icon: Icons.tune_rounded,
+                                      active: _zoomLocked || _liveSync || !_panLocked,
+                                      tooltip: 'Studio, Sync, assWrite, Zoom & PDF',
+                                      onTap: _openControlsSheet,
+                                    ),
+                                    _IconBtn(
+                                      icon: Icons.visibility_off_outlined,
+                                      tooltip: 'Hide toolbar for full page',
+                                      onTap: () => setState(() {
+                                        _toolbarCollapsed = true;
+                                        _inkPaletteOpen = false;
+                                      }),
+                                    ),
+                                  ],
+                                ),
                               ),
-                              _IconBtn(
-                                icon: Icons.fit_screen_rounded,
-                                tooltip: 'Fit Red Margins',
-                                onTap: _fitToRedMargins,
-                              ),
-                              _IconBtn(
-                                icon: Icons.picture_as_pdf_rounded,
-                                tooltip: 'Export Multi-Page PDF',
-                                onTap: _exportBoardPdf,
-                              ),
-                              _IconBtn(
-                                icon: Icons.visibility_off_outlined,
-                                tooltip: 'Hide toolbar for full page',
-                                onTap: () =>
-                                    setState(() => _toolbarCollapsed = true),
-                              ),
-                            ],
+                            ),
                           ),
                         ),
+                      ],
+                    ),
+                  ),
+                ),
+
+              // ── FLOATING 6-INK PALETTE POPOVER (RIGHT BELOW BAR) ──
+              if (!_toolbarCollapsed && _inkPaletteOpen)
+                Positioned(
+                  top: 56,
+                  right: 16,
+                  child: SafeArea(
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFAFFFDF8),
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(color: const Color(0x2E1B2432)),
+                        boxShadow: const [
+                          BoxShadow(
+                            color: Color(0x221B2432),
+                            blurRadius: 16,
+                            offset: Offset(0, 6),
+                          ),
+                        ],
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          for (final p in DiaryInkPreset.palette)
+                            GestureDetector(
+                              onTap: () => setState(() {
+                                _ink = p;
+                                if (_tool == PadTool.eraser) {
+                                  _tool = PadTool.fineNib;
+                                }
+                                _inkPaletteOpen = false;
+                              }),
+                              child: Container(
+                                width: 26,
+                                height: 26,
+                                margin: const EdgeInsets.symmetric(horizontal: 4),
+                                decoration: BoxDecoration(
+                                  color: p.color,
+                                  shape: BoxShape.circle,
+                                  border: Border.all(
+                                    color: _ink.hex == p.hex
+                                        ? const Color(0xFF1B2432)
+                                        : Colors.white,
+                                    width: _ink.hex == p.hex ? 2.6 : 1.6,
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
                       ),
                     ),
                   ),
-                ],
-              ),
-            ),
-          ),
+                ),
             ],
           );
         },
